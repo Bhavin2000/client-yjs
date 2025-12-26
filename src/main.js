@@ -1,105 +1,173 @@
-// 1. IMPORT GUN AND STYLES
-import './style.css'; // This tells Vite to load your CSS
-import Gun from 'gun';  // <--- This loads Gun from NPM
+import './style.css';
+import * as Y from 'yjs';
+import { WebrtcProvider } from 'y-webrtc';
+import { IndexeddbPersistence } from 'y-indexeddb';
 
-// 2. CONFIGURATION
-const peers = [
-  'https://superrely.neoverse.live/gun'
-];
+const SIGNALING = ['wss://signaling-server-yjs.onrender.com'];
 
-const gun = Gun({ peers: peers });
-const app = gun.get('canvas-feed-v2');
+// 1. IDENTITY
+let myId = localStorage.getItem('my_user_id');
+if (!myId) {
+  myId = Math.random().toString(36).substr(2, 9);
+  localStorage.setItem('my_user_id', myId);
+}
+let myName = localStorage.getItem('user_name') || "Anon";
 
-// Connection Check
-setInterval(() => {
-  // In npm version, accessing peers might differ slightly, but this usually works
-  // If gun._.opt.peers is undefined, simply check if we have data coming in
-  const peerCount = gun._.opt.peers ? Object.keys(gun._.opt.peers).length : 0;
-  const dot = document.getElementById('status');
-  if (dot && peerCount > 0) dot.className = 'online';
-}, 2000);
+// ==========================================
+// 2. MY DATA (Posts + Interactions)
+// ==========================================
+const myDoc = new Y.Doc();
+new IndexeddbPersistence(`smart-feed-${myId}`, myDoc);
+new WebrtcProvider(`feed-${myId}`, myDoc, { signaling: SIGNALING });
 
-// 3. EVENT LISTENERS
-// We attach the click event here instead of in HTML
-document.getElementById('postBtn').addEventListener('click', handlePost);
+const myPosts = myDoc.getArray('posts');
+const myInteractions = myDoc.getMap('interactions'); // Key: PostID, Value: "like" or "seen"
 
-// 4. POST LOGIC
-async function handlePost() {
-  const textInput = document.getElementById('msgInput');
-  // const fileInput = document.getElementById('fileInput'); // Uncomment if you add file input back
-  const btn = document.getElementById('postBtn');
+// ==========================================
+// 3. GLOBAL DIRECTORY
+// ==========================================
+const globalDoc = new Y.Doc();
+new WebrtcProvider('global-directory-v3', globalDoc, { signaling: SIGNALING });
+const onlineUsers = globalDoc.getMap('users');
 
-  const text = textInput.value.trim();
-  // const file = fileInput.files[0]; 
-  const file = null; // Placeholder since input is commented out
+setInterval(() => onlineUsers.set(myId, { name: myName, lastSeen: Date.now() }), 5000);
 
-  if (!text && !file) return;
+// ==========================================
+// 4. THE SMART AGGREGATOR
+// ==========================================
+const connectedPeers = new Map();
+const MAX_PEERS = 15;
 
-  btn.disabled = true;
-  btn.innerText = "Posting...";
+onlineUsers.observe(() => {
+  // Connect to random peers (Same as before)
+  const allUsers = Array.from(onlineUsers.keys()).filter(id => id !== myId);
+  const randomUsers = allUsers.sort(() => 0.5 - Math.random()).slice(0, MAX_PEERS);
 
-  let base64Data = null;
+  randomUsers.forEach(userId => {
+    if (!connectedPeers.has(userId)) connectToUser(userId);
+  });
+});
 
-  if (file) {
-    base64Data = await new Promise(resolve => {
-      const reader = new FileReader();
-      reader.onload = (e) => resolve(e.target.result);
-      reader.readAsDataURL(file);
-    });
-  }
+function connectToUser(userId) {
+  const remoteDoc = new Y.Doc();
+  const provider = new WebrtcProvider(`feed-${userId}`, remoteDoc, { signaling: SIGNALING });
 
-  app.set({
-    text: text,
-    image: base64Data,
-    timestamp: Date.now()
+  const remotePosts = remoteDoc.getArray('posts');
+  const remoteInteractions = remoteDoc.getMap('interactions'); // We also fetch their likes!
+
+  // Store everything we need to calculate scores
+  connectedPeers.set(userId, {
+    posts: remotePosts,
+    interactions: remoteInteractions
   });
 
-  textInput.value = "";
-  // fileInput.value = "";
-  btn.disabled = false;
-  btn.innerText = "Post";
+  remotePosts.observe(renderSmartFeed);
+  remoteInteractions.observe(renderSmartFeed); // Re-render if they like something
 }
 
-// 5. RENDER LOGIC
-app.map().on((post, id) => {
-  if (!post) return;
-  if (document.getElementById(id)) return;
+// ==========================================
+// 5. THE ALGORITHM (Ranking & Filtering)
+// ==========================================
+function renderSmartFeed() {
+  let allPosts = [];
 
-  const div = document.createElement('div');
-  div.className = 'card';
-  div.id = id;
+  // Step A: Gather ALL likes from everyone I'm connected to
+  // This creates a "Local Popularity" score
+  const globalLikeCounts = {};
 
-  let htmlContent = '';
+  connectedPeers.forEach(peer => {
+    peer.interactions.forEach((action, postId) => {
+      if (action === 'like') {
+        globalLikeCounts[postId] = (globalLikeCounts[postId] || 0) + 1;
+      }
+    });
+  });
 
-  if (post.image) {
-    htmlContent += `<canvas id="canvas-${id}"></canvas>`;
-  }
+  // Step B: Gather Posts
+  // 1. Get my posts
+  myPosts.forEach(p => allPosts.push({ ...p, isMine: true }));
+  // 2. Get peer posts
+  connectedPeers.forEach(peer => {
+    peer.posts.forEach(p => allPosts.push({ ...p, isMine: false }));
+  });
 
-  if (post.text) {
-    htmlContent += `<div class="text-content">${escapeHtml(post.text)}</div>`;
-  }
+  // Step C: Apply The "Instagram Logic"
+  const feedElement = document.getElementById('feed');
+  feedElement.innerHTML = '';
 
-  htmlContent += `<div class="meta">${new Date(post.timestamp).toLocaleTimeString()}</div>`;
-  div.innerHTML = htmlContent;
+  const processedPosts = allPosts
+    .filter(post => {
+      // FILTER 1: Hide posts I have already liked (Instagram style)
+      if (myInteractions.has(post.id)) return false;
+      return true;
+    })
+    .map(post => {
+      // SCORE 1: Popularity (How many peers liked it?)
+      const popularityScore = (globalLikeCounts[post.id] || 0) * 10;
 
-  const feed = document.getElementById('feed');
-  feed.insertBefore(div, feed.firstChild);
+      // SCORE 2: Freshness (Newer is better)
+      // We penalize old posts slightly
+      const hoursOld = (Date.now() - post.timestamp) / (1000 * 60 * 60);
+      const freshnessScore = 100 - hoursOld;
 
-  if (post.image) {
-    const canvas = document.getElementById(`canvas-${id}`);
-    const ctx = canvas.getContext('2d');
-    const img = new Image();
+      return { ...post, score: popularityScore + freshnessScore, likes: globalLikeCounts[post.id] || 0 };
+    })
+    .sort((a, b) => b.score - a.score); // HIGHEST SCORE FIRST
 
-    img.src = post.image;
-    img.onload = function () {
-      canvas.width = img.width;
-      canvas.height = img.height;
-      ctx.drawImage(img, 0, 0);
+  // Step D: Render
+  processedPosts.forEach(post => {
+    const div = document.createElement('div');
+    div.className = 'card';
+    div.innerHTML = `
+            ${post.image ? `<img src="${post.image}" style="width:100%; display:block; margin-bottom:10px;">` : ''}
+            <div class="text-content">
+                <strong style="color: #007aff">@${escapeHtml(post.who)}</strong>
+                ${escapeHtml(post.text)}
+            </div>
+            <div class="meta">
+                ❤️ ${post.likes} people liked this (in your circle)
+            </div>
+            <button class="like-btn" onclick="handleLike('${post.id}')">Like & Remove</button>
+        `;
 
-      img.src = "";
-      post.image = null;
-    };
-  }
+    // Attach event listener efficiently
+    div.querySelector('.like-btn').addEventListener('click', () => handleLike(post.id));
+
+    feedElement.appendChild(div);
+  });
+}
+
+// ==========================================
+// 6. ACTIONS
+// ==========================================
+// When I like a post, I write to MY database, not theirs.
+window.handleLike = (postId) => {
+  // 1. Mark as Liked in my DB
+  myDoc.transact(() => {
+    myInteractions.set(postId, 'like');
+  });
+
+  // 2. Re-run algorithm (The post will disappear immediately because of Filter 1)
+  renderSmartFeed();
+};
+
+
+// Posting Logic (Standard)
+document.getElementById('postBtn').addEventListener('click', () => {
+  const text = document.getElementById('msgInput').value;
+  if (!text) return;
+
+  myDoc.transact(() => {
+    myPosts.insert(0, [{
+      id: myId + '-' + Date.now(), // Unique ID
+      text: text,
+      who: myName,
+      timestamp: Date.now(),
+      image: null
+    }]);
+  });
+  document.getElementById('msgInput').value = "";
+  renderSmartFeed();
 });
 
 function escapeHtml(text) {
